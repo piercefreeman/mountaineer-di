@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import inspect
-from typing import Any
+from typing import Any, Sequence
+
+from .exceptions import ParameterValidationError
 
 try:
     import fastapi.params as _fastapi_params_module
@@ -23,6 +25,26 @@ except ImportError:
     _StarletteRequest: type[Any] | None = None
 else:
     _StarletteRequest = _StarletteRequestType
+
+try:
+    from fastapi.exceptions import (
+        RequestValidationError as _FastAPIRequestValidationError,
+    )
+except ImportError:
+    _ParameterValidationErrorType: type[ParameterValidationError] = (
+        ParameterValidationError
+    )
+else:
+
+    class _FastAPIParameterValidationError(
+        ParameterValidationError,
+        _FastAPIRequestValidationError,
+    ):
+        def __init__(self, errors: Sequence[Any]) -> None:
+            _FastAPIRequestValidationError.__init__(self, errors)
+            ParameterValidationError.__init__(self, errors)
+
+    _ParameterValidationErrorType = _FastAPIParameterValidationError
 
 _REQUEST_TYPES: tuple[type[Any], ...] = tuple(
     request_type
@@ -68,3 +90,7 @@ def _is_optional_request_annotation(annotation: Any) -> bool:
         except TypeError:
             return False
     return False
+
+
+def _parameter_validation_error(errors: Sequence[Any]) -> ParameterValidationError:
+    return _ParameterValidationErrorType(errors)

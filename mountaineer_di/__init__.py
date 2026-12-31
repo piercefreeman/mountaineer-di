@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .exceptions import ParameterValidationError
 from .markers import Depends
 from .overrides import dependency_override
 from .resolver_core import (
@@ -15,6 +16,7 @@ from .signatures import (
 __all__ = [
     "DependencyResolver",
     "Depends",
+    "ParameterValidationError",
     "dependency_override",
     "get_function_dependencies",
     "isolate_dependency_only_function",
