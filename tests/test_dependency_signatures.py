@@ -19,11 +19,13 @@ from typing import Annotated, Any
 
 import pytest
 from fastapi import Depends as FastAPIDepends, Query, Request
+from fastapi.exceptions import RequestValidationError
 from starlette.datastructures import Headers
 from typing_extensions import assert_type
 
 from mountaineer_di import (
     Depends,
+    ParameterValidationError,
     get_function_dependencies,
     isolate_dependency_only_function,
     provide_dependencies,
@@ -445,3 +447,125 @@ async def test_isolate_dependency_only_function_and_strip_depends() -> None:
 
     stripped = strip_depends_from_signature(test_complex_function)
     assert set(stripped.parameters) == {"payload", "request"}
+
+
+class _InvoicePage:
+    """Stands in for a page controller whose render() trusts its typed parameters."""
+
+    async def render(
+        self,
+        invoice_id: int,
+        page_size: int = Query(10, le=100),
+    ) -> tuple[int, int]:
+        return (invoice_id, page_size)
+
+
+def _annotated_page_size(
+    page_size: Annotated[int, Query(le=100)] = 10,
+) -> int:
+    return page_size
+
+
+async def _render_with_annotated_dependency(
+    invoice_id: int,
+    page_size: int = Depends(_annotated_page_size),
+) -> tuple[int, int]:
+    return (invoice_id, page_size)
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [_InvoicePage().render, _render_with_annotated_dependency],
+    ids=["default-query-field", "annotated-query-field-in-dependency"],
+)
+@pytest.mark.parametrize(
+    "path, query_string, expected_loc",
+    [
+        # Wrong type for a path parameter
+        ("/invoices/1 or 1=1", b"", ("path", "invoice_id")),
+        # Right type, but outside the declared Query(le=100) constraint
+        ("/invoices/1", b"page_size=999999", ("query", "page_size")),
+        # Wrong type for an explicit query field
+        ("/invoices/1", b"page_size=abc", ("query", "page_size")),
+    ],
+    ids=["path-type", "query-constraint", "query-type"],
+)
+async def test_invalid_request_parameters_are_rejected(
+    handler: Any,
+    path: str,
+    query_string: bytes,
+    expected_loc: tuple[str, str],
+) -> None:
+    """Verify request values that fail the declared type or constraints never reach the callable."""
+
+    with pytest.raises(ParameterValidationError) as exc_info:
+        async with get_function_dependencies(
+            callable=handler,
+            url="/invoices/{invoice_id}",
+            request=_build_request(path=path, query_string=query_string),
+        ) as kwargs:
+            pytest.fail(f"Resolved unvalidated parameters: {kwargs}")
+
+    assert [tuple(error["loc"]) for error in exc_info.value.errors()] == [expected_loc]
+    # FastAPI turns this exception into a 422, matching its own parameter handling
+    assert isinstance(exc_info.value, RequestValidationError)
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [_InvoicePage().render, _render_with_annotated_dependency],
+    ids=["default-query-field", "annotated-query-field-in-dependency"],
+)
+async def test_valid_constrained_request_parameters_are_coerced(handler: Any) -> None:
+    """Verify valid request values are still coerced to the declared types."""
+
+    async with get_function_dependencies(
+        callable=handler,
+        url="/invoices/{invoice_id}",
+        request=_build_request(path="/invoices/12", query_string=b"page_size=50"),
+    ) as kwargs:
+        assert await handler(**kwargs) == (12, 50)
+
+    async with get_function_dependencies(
+        callable=handler,
+        url="/invoices/{invoice_id}",
+        request=_build_request(path="/invoices/12", query_string=b""),
+    ) as kwargs:
+        assert await handler(**kwargs) == (12, 10)
+
+
+async def test_invalid_inferred_query_parameter_is_rejected() -> None:
+    """Verify query values inferred from a bare parameter name are validated too."""
+
+    def handler(limit: int = 10) -> int:
+        return limit
+
+    with pytest.raises(ParameterValidationError) as exc_info:
+        async with get_function_dependencies(
+            callable=handler,
+            request=_build_request(query_string=b"limit=10;drop"),
+        ):
+            pass
+
+    assert [tuple(error["loc"]) for error in exc_info.value.errors()] == [
+        ("query", "limit")
+    ]
+
+
+async def test_request_values_are_not_injected_into_unvalidatable_parameters() -> None:
+    """Verify a request can't override a parameter whose type we have no way to validate."""
+
+    class Settings:
+        def __init__(self, admin: bool = False) -> None:
+            self.admin = admin
+
+    default_settings = Settings()
+
+    def handler(settings: Settings = default_settings) -> Settings:
+        return settings
+
+    async with get_function_dependencies(
+        callable=handler,
+        request=_build_request(query_string=b"settings=from-request"),
+    ) as kwargs:
+        assert handler(**kwargs) is default_settings

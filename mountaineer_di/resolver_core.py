@@ -97,6 +97,8 @@ class DependencyResolver:
             TypeError: If a required non-dependency parameter cannot be
                 resolved.
             RuntimeError: If dependency resolution detects a cycle.
+            ParameterValidationError: If a value taken from the request fails
+                the type or constraints declared for its parameter.
         """
 
         func_signature = signature(func)
@@ -234,15 +236,27 @@ class DependencyResolver:
     ) -> _ResolvedParameter:
         alias = getattr(field_info, "alias", None) or parameter.name
         field_kind = _fastapi_field_info_kind(field_info)
-        if field_kind == "path":
-            raw_value = self._request_resolver.path_params().get(alias)
-            return self._coerce_optional(annotation, raw_value)
-        if field_kind == "query":
-            raw_value = _pick_query_value(
-                self._request_resolver.query_values(alias),
+        if field_kind is None:
+            return _ResolvedParameter(found=False)
+
+        def coerce(raw_value: Any) -> _ResolvedParameter:
+            return self._coerce_optional(
                 annotation,
+                raw_value,
+                location=field_kind,
+                name=alias,
+                field_info=field_info,
             )
-            return self._coerce_optional(annotation, raw_value)
+
+        if field_kind == "path":
+            return coerce(self._request_resolver.path_params().get(alias))
+        if field_kind == "query":
+            return coerce(
+                _pick_query_value(
+                    self._request_resolver.query_values(alias),
+                    annotation,
+                )
+            )
         if field_kind == "header":
             header_name = alias
             if header_name == parameter.name and getattr(
@@ -251,21 +265,19 @@ class DependencyResolver:
                 True,
             ):
                 header_name = header_name.replace("_", "-")
-            raw_value = self._request_resolver.header_value(header_name)
-            return self._coerce_optional(annotation, raw_value)
+            return coerce(self._request_resolver.header_value(header_name))
         if field_kind == "cookie":
-            raw_value = self._request_resolver.cookie_value(alias)
-            return self._coerce_optional(annotation, raw_value)
+            return coerce(self._request_resolver.cookie_value(alias))
         if field_kind == "body":
             body = await self._request_resolver.body()
             if isinstance(body, dict):
                 if alias in body:
-                    return self._coerce_optional(annotation, body[alias])
+                    return coerce(body[alias])
                 if getattr(field_info, "embed", False):
                     return _ResolvedParameter(found=False)
-                return self._coerce_optional(annotation, body)
+                return coerce(body)
             if body is not None:
-                return self._coerce_optional(annotation, body)
+                return coerce(body)
         return _ResolvedParameter(found=False)
 
     async def _resolve_from_inferred_request(
@@ -275,22 +287,45 @@ class DependencyResolver:
     ) -> _ResolvedParameter:
         path_params = self._request_resolver.path_params()
         if parameter.name in path_params:
-            return self._coerce_optional(annotation, path_params[parameter.name])
+            return self._coerce_optional(
+                annotation,
+                path_params[parameter.name],
+                location="path",
+                name=parameter.name,
+            )
 
         query_values = self._request_resolver.query_values(parameter.name)
         if query_values:
-            raw_value = _pick_query_value(query_values, annotation)
-            return self._coerce_optional(annotation, raw_value)
+            return self._coerce_optional(
+                annotation,
+                _pick_query_value(query_values, annotation),
+                location="query",
+                name=parameter.name,
+            )
 
         return _ResolvedParameter(found=False)
 
-    def _coerce_optional(self, annotation: Any, raw_value: Any) -> _ResolvedParameter:
+    def _coerce_optional(
+        self,
+        annotation: Any,
+        raw_value: Any,
+        *,
+        location: str,
+        name: str,
+        field_info: Any | None = None,
+    ) -> _ResolvedParameter:
         if raw_value is None:
             return _ResolvedParameter(found=False)
-        return _ResolvedParameter(
-            found=True,
-            value=_coerce_value(annotation, raw_value),
+        value = _coerce_value(
+            annotation,
+            raw_value,
+            location=location,
+            name=name,
+            field_info=field_info,
         )
+        if value is _MISSING:
+            return _ResolvedParameter(found=False)
+        return _ResolvedParameter(found=True, value=value)
 
 
 @asynccontextmanager

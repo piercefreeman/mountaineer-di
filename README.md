@@ -101,6 +101,13 @@ If the request contains `GET /items/7?q=test`, `result` becomes:
 (7, "test", "<x-token header>")
 ```
 
+Request values are validated against the parameter's annotation and any
+constraints declared on it (`Query(le=100)`, `Annotated[int, Path(gt=0)]`, ...).
+A value that fails raises `mountaineer_di.ParameterValidationError` instead of
+reaching your callable. With FastAPI installed that exception is also a
+`RequestValidationError`, so letting it propagate from an endpoint produces the
+usual 422 response.
+
 ## FastAPI Interop
 
 You can mix native and FastAPI dependency markers in the same graph:
