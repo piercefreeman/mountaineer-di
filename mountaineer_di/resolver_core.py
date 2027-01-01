@@ -18,7 +18,7 @@ from .annotations import (
     _pick_query_value,
     _strip_annotated,
 )
-from .optional_fastapi import _fastapi_field_info_kind
+from .optional_fastapi import _fastapi_field_info_kind, _parameter_validation_error
 from .overrides import _callable_dependency_overrides
 from .request_parsing import _RequestResolver, _ResolvedParameter
 
@@ -219,6 +219,12 @@ class DependencyResolver:
             default = _field_default(field_info)
             if default is not _MISSING:
                 return _ResolvedParameter(found=True, value=default)
+            if parameter.default is field_info or (
+                parameter.default is inspect.Parameter.empty
+            ):
+                # `= Header()` puts the marker in the default slot. It declares
+                # a required field and is never a value to inject.
+                return self._missing_required_field(parameter, field_info)
         else:
             resolved = await self._resolve_from_inferred_request(parameter, annotation)
             if resolved.found:
@@ -227,6 +233,33 @@ class DependencyResolver:
         if parameter.default is not inspect.Parameter.empty:
             return _ResolvedParameter(found=True, value=parameter.default)
         return _ResolvedParameter(found=False)
+
+    def _missing_required_field(
+        self,
+        parameter: inspect.Parameter,
+        field_info: Any,
+    ) -> _ResolvedParameter:
+        """
+        Handle a request field that has no default and that the request didn't
+        supply. With a request to answer for it this is the caller's error,
+        reported like FastAPI reports its own missing parameters.
+        """
+
+        field_kind = _fastapi_field_info_kind(field_info)
+        if self._request is None or field_kind is None:
+            return _ResolvedParameter(found=False)
+
+        alias = getattr(field_info, "alias", None) or parameter.name
+        raise _parameter_validation_error(
+            [
+                {
+                    "type": "missing",
+                    "loc": (field_kind, alias),
+                    "msg": "Field required",
+                    "input": None,
+                }
+            ]
+        )
 
     async def _resolve_from_field_info(
         self,

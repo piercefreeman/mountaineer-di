@@ -18,7 +18,7 @@ from inspect import signature
 from typing import Annotated, Any
 
 import pytest
-from fastapi import Depends as FastAPIDepends, Query, Request
+from fastapi import Cookie, Depends as FastAPIDepends, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.datastructures import Headers
 from typing_extensions import assert_type
@@ -569,3 +569,77 @@ async def test_request_values_are_not_injected_into_unvalidatable_parameters() -
         request=_build_request(query_string=b"settings=from-request"),
     ) as kwargs:
         assert handler(**kwargs) is default_settings
+
+
+def _gateway_user_default(x_gateway_user: str = Header()) -> str:
+    return x_gateway_user
+
+
+def _gateway_user_annotated(x_gateway_user: Annotated[str, Header()]) -> str:
+    return x_gateway_user
+
+
+def _export_token_query(export_token: str = Query()) -> str:
+    return export_token
+
+
+def _export_token_cookie(export_token: str = Cookie()) -> str:
+    return export_token
+
+
+@pytest.mark.parametrize(
+    "guard, expected_loc",
+    [
+        (_gateway_user_default, ("header", "x_gateway_user")),
+        (_gateway_user_annotated, ("header", "x_gateway_user")),
+        (_export_token_query, ("query", "export_token")),
+        (_export_token_cookie, ("cookie", "export_token")),
+    ],
+    ids=["default-header", "annotated-header", "default-query", "default-cookie"],
+)
+async def test_missing_required_request_field_is_rejected(
+    guard: Any,
+    expected_loc: tuple[str, str],
+) -> None:
+    """Verify a required request field the caller didn't send never resolves to a value."""
+
+    def handler(value: str = Depends(guard)) -> str:
+        return value
+
+    with pytest.raises(ParameterValidationError) as exc_info:
+        async with get_function_dependencies(
+            callable=handler,
+            request=_build_request(),
+        ) as kwargs:
+            pytest.fail(f"Resolved a field the request didn't send: {kwargs}")
+
+    errors = exc_info.value.errors()
+    assert [(error["type"], tuple(error["loc"])) for error in errors] == [
+        ("missing", expected_loc)
+    ]
+    # FastAPI turns this exception into a 422, matching its own parameter handling
+    assert isinstance(exc_info.value, RequestValidationError)
+
+
+async def test_required_request_field_is_injected_when_sent() -> None:
+    """Verify a required header is passed through once the request carries it."""
+
+    def handler(x_token: str = Header()) -> str:
+        return x_token
+
+    async with get_function_dependencies(
+        callable=handler,
+        request=_build_request(),
+    ) as kwargs:
+        assert handler(**kwargs) == "edge-token"
+
+
+async def test_required_request_field_without_request_is_unresolved() -> None:
+    """Verify the field marker isn't used as the value when there is no request to read."""
+
+    def handler(x_token: str = Header()) -> str:
+        return x_token
+
+    with pytest.raises(TypeError, match="Missing required parameter 'x_token'"):
+        async with get_function_dependencies(callable=handler) as kwargs:
+            pytest.fail(f"Resolved a field without a request: {kwargs}")
